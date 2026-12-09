@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: trustvault
+    runtime: docker
+    plan: starter            # persistent disks need a paid instance; free instances lose files on restart
+    healthCheckPath: /
+    envVars:
+      - key: TRUST_PROXY     # Render terminates TLS in front of the app
+        value: "1"
+      - key: ADMIN_EMAILS    # comma-separated; these emails become admins when they register
+        sync: false
+    disk:
+      name: trustvault-data
+      mountPath: /data
+      sizeGB: 1

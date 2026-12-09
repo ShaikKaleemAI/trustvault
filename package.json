@@ -1,0 +1,3 @@
+{ "name": "trustvault", "version": "1.0.0", "private": true, "description": "Secure document sharing with server-side access control and a tamper-evident audit trail",
+  "engines": { "node": ">=22.13" },
+  "scripts": { "start": "node server/index.js", "test": "node --test --no-warnings test/*.test.js" } }
