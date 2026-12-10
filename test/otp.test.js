@@ -8,7 +8,7 @@ const PwStrength = require('../public/strength.js');
 let base, server, db; const jar = {}, mails = [];
 const PW = 'Correct-Horse-9', NEW = 'Another-Strong-Pass-42';
 test.before(async () => {
-  ({ server, db } = createApp({ dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'tv-otp-')), mailer: { sendOtp: async (m) => { mails.push(m); } } }));
+  ({ server, db } = createApp({ dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'tv-otp-')), requireEmailOtp: true, mailer: { sendOtp: async (m) => { mails.push(m); } } }));
   await new Promise((r) => server.listen(0, r)); base = `http://127.0.0.1:${server.address().port}`;
 });
 test.after(() => server.close());

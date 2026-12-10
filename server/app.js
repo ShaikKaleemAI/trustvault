@@ -21,7 +21,7 @@ function checkPw(pw, stored) {
   return crypto.timingSafeEqual(got, Buffer.from(h, 'hex'));
 }
 
-function createApp({ dataDir, adminEmails = [], secureCookie = false, trustProxy = false, mailer = createMailer({ production: secureCookie }) }) {
+function createApp({ dataDir, adminEmails = [], secureCookie = false, trustProxy = false, requireEmailOtp = false, registerLimit = 30, mailer = createMailer({ production: secureCookie }) }) {
   fs.mkdirSync(path.join(dataDir, 'uploads'), { recursive: true });
   const db = new DatabaseSync(path.join(dataDir, 'trustvault.db'));
   db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;');
@@ -55,6 +55,13 @@ function createApp({ dataDir, adminEmails = [], secureCookie = false, trustProxy
     return { ok: true, count: n };
   }
 
+  // Email verification mode: an admin's saved choice wins; until one is made, the REQUIRE_EMAIL_OTP default applies (off = "testing mode", instant sign-up).
+  const otpOn = () => { const r = q("SELECT value FROM settings WHERE key='email_otp'").get(); return r ? r.value === 'on' : requireEmailOtp; };
+  const emailReady = () => !!(mailer.configured || !secureCookie);
+  function settingsJson() { const r = q("SELECT s.updated_at, u.name FROM settings s LEFT JOIN users u ON u.id=s.updated_by WHERE s.key='email_otp'").get(); return { email_otp: otpOn(), email_configured: emailReady(), changed_at: r ? r.updated_at : null, changed_by: r ? r.name : null }; }
+  // Is DATA_DIR on its own mounted disk (survives restarts) or on the container's throw-away filesystem? (Render free instances: the latter.)
+  function volumeInfo() { try { return { separate: fs.statSync(dataDir).dev !== fs.statSync(path.join(__dirname, '..')).dev }; } catch { return { separate: null }; } }
+  if (secureCookie && volumeInfo().separate === false) console.warn('[storage] WARNING: DATA_DIR shares the app filesystem. Accounts, files and the audit log will be LOST on restart or redeploy. Attach a persistent disk (see DEPLOY.md).');
   // ---- email one-time codes (OTP) ----
   const OTP_TTL = 10 * 60000, OTP_TRIES = 5, OTP_GAP = 60000, OTP_PER_HOUR = 6;
   const otpHash = (email, salt, code) => sha(`${salt}|${email}|${code}`);
@@ -131,9 +138,11 @@ function createApp({ dataDir, adminEmails = [], secureCookie = false, trustProxy
     const m = req.method, p = url.pathname;
     if (m !== 'GET' && m !== 'HEAD') { const o = req.headers.origin; if (o && new URL(o).host !== req.headers.host) return err(res, 403, 'Cross-origin request refused'); }
     let r;
+    if (m === 'GET' && p === '/api/config') return send(res, 200, { otp: otpOn(), reset: emailReady() });
+    if (m === 'GET' && p === '/api/health') return send(res, 200, { ok: true, persistent_volume: volumeInfo().separate });
     if (m === 'POST' && p === '/api/auth/register') {
       const rk = clientIp(req), rr = (regs.get(rk) || []).filter((t) => Date.now() - t < 3600000);
-      if (rr.length >= 10) return err(res, 429, 'Too many accounts created from this network. Try again later.');
+      if (rr.length >= registerLimit) return err(res, 429, 'Too many accounts created from this network. Try again later.');
       rr.push(Date.now()); regs.set(rk, rr);
       const b = await readJson(req); const name = cleanName(b.name), email = String(b.email || '').trim().toLowerCase(), pw = String(b.password || '');
       if (!name) return err(res, 400, 'Enter your full name');
@@ -142,6 +151,12 @@ function createApp({ dataDir, adminEmails = [], secureCookie = false, trustProxy
       if (b.confirm !== pw) return err(res, 400, 'The two passwords don’t match');
       const ex = q('SELECT * FROM users WHERE email=?').get(email);
       if (ex && ex.email_verified) return err(res, 409, 'An account with this email already exists');
+      if (!otpOn()) {   // testing mode: classic sign-up: no email step, the account is usable straight away
+        const u = ex ? { ...ex, name } : { id: uid(), name, email, role: admins.has(email) ? 'admin' : 'user' };
+        if (ex) q('UPDATE users SET name=?, pw_hash=?, email_verified=1 WHERE id=?').run(name, hashPw(pw), ex.id);
+        else q('INSERT INTO users (id,name,email,pw_hash,role,created_at,email_verified) VALUES (?,?,?,?,?,?,1)').run(u.id, name, email, hashPw(pw), u.role, now());
+        return startSession(req, res, u, 201);
+      }
       let u;
       if (ex) { q('UPDATE users SET name=?, pw_hash=? WHERE id=?').run(name, hashPw(pw), ex.id); u = { ...ex, name }; }   // an unverified sign-up can be redone; it grants nothing until the code is confirmed
       else { u = { id: uid(), name, email, role: admins.has(email) ? 'admin' : 'user' }; q('INSERT INTO users (id,name,email,pw_hash,role,created_at,email_verified) VALUES (?,?,?,?,?,?,0)').run(u.id, name, email, hashPw(pw), u.role, now()); }
@@ -161,7 +176,10 @@ function createApp({ dataDir, adminEmails = [], secureCookie = false, trustProxy
       if (!throttle(misc, 'mail|' + clientIp(req), 20, 3600000)) return err(res, 429, 'Too many requests. Try again later.');
       const b = await readJson(req), email = String(b.email || '').trim().toLowerCase(), u = q('SELECT * FROM users WHERE email=?').get(email);
       const purpose = p.endsWith('/forgot') ? 'reset' : 'verify';
-      if (u && (purpose === 'reset' || !u.email_verified)) { try { await sendCode(u, purpose); } catch (e) { return mailFail(res, e); } }
+      let outcome = 'no-account';
+      if (u && (purpose === 'reset' || !u.email_verified)) { try { outcome = (await sendCode(u, purpose)).wait ? 'throttled' : 'sent'; } catch (e) { console.error(`[otp] ${purpose} send failed: ${e.code || e.message}`); return mailFail(res, e); } }
+      else if (u) outcome = 'already-verified';
+      if (secureCookie) console.log(`[otp] ${purpose} request: ${outcome}`);   // server log only (visible in Render Logs); the browser gets the same answer either way
       return send(res, 200, { ok: true, resend_in: 60 });   // same answer whether or not the account exists
     }
     if (m === 'POST' && p === '/api/auth/reset') {
@@ -183,13 +201,29 @@ function createApp({ dataDir, adminEmails = [], secureCookie = false, trustProxy
       const ok = checkPw(String(b.password || ''), u ? u.pw_hash : DUMMY) && u;
       if (!ok) { const n = (f && Date.now() - f.t < 15 * 60000 ? f.n : 0) + 1; fails.set(key, { n, t: Date.now() }); if (u && (n === 1 || n === 5)) tx(() => audit({ actor_id: u.id, actor_name: u.name, action: 'login_failed', detail: n === 5 ? 'account locked for 15 minutes' : 'incorrect password' })); return err(res, 401, 'Incorrect email or password'); }
       fails.delete(key);
-      if (!u.email_verified) { try { await sendCode(u, 'verify'); } catch {} return send(res, 403, { error: 'Please verify your email to continue. We’ve sent you a new code.', needs_verification: true, email }); }
+      if (admins.has(u.email) && u.role !== 'admin') { tx(() => { q("UPDATE users SET role='admin' WHERE id=?").run(u.id); audit({ actor_id: u.id, actor_name: u.name, action: 'admin_granted', detail: 'listed in ADMIN_EMAILS' }); }); u.role = 'admin'; }   // the allow-list is deployment config, changing it is how an admin is made
+      if (!u.email_verified && !otpOn()) q('UPDATE users SET email_verified=1 WHERE id=?').run(u.id);   // OTP switched off: nobody stays locked out
+      else if (!u.email_verified) { try { await sendCode(u, 'verify'); } catch {} return send(res, 403, { error: 'Please verify your email to continue. We’ve sent you a new code.', needs_verification: true, email }); }
       return startSession(req, res, u, 200);
     }
     const user = sessionUser(req);
     if (!user) return err(res, 401, 'Your session has expired');
     if (m === 'POST' && p === '/api/auth/logout') { q('DELETE FROM sessions WHERE token_hash=?').run(user.token_hash); return send(res, 200, { ok: true }, { 'Set-Cookie': setCookie('', 0) }); }
     if (m === 'GET' && p === '/api/me') return send(res, 200, { user: pub(user) });
+    if (p === '/api/admin/settings') {
+      if (user.role !== 'admin') return err(res, 403, 'Admins only');
+      if (m === 'GET') return send(res, 200, settingsJson());
+      if (m === 'PUT') {
+        const b = await readJson(req); if (typeof b.email_otp !== 'boolean') return err(res, 400, 'email_otp must be true or false');
+        if (b.email_otp && !emailReady()) return err(res, 409, 'Email delivery is not set up on this server (BREVO_API_KEY and BREVO_SENDER_EMAIL), so verified mode cannot be turned on');
+        const was = otpOn();
+        if (was !== b.email_otp) tx(() => {
+          q("INSERT INTO settings (key,value,updated_at,updated_by) VALUES ('email_otp',?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at, updated_by=excluded.updated_by").run(b.email_otp ? 'on' : 'off', now(), user.id);
+          audit({ actor_id: user.id, actor_name: user.name, action: 'settings_changed', detail: `email verification ${was ? 'on' : 'off'} -> ${b.email_otp ? 'on' : 'off'}` });
+        });
+        return send(res, 200, settingsJson());
+      }
+    }
     if (m === 'GET' && p === '/api/documents') {
       const owned = q('SELECT d.*, u.name AS owner_name FROM documents d JOIN users u ON u.id=d.owner_id WHERE d.owner_id=? AND d.deleted_at IS NULL ORDER BY d.created_at DESC').all(user.id)
         .map((d) => docJson({ doc: d, level: 'owner', manage: true, view: true, download: true }, true));
@@ -223,7 +257,7 @@ function createApp({ dataDir, adminEmails = [], secureCookie = false, trustProxy
     if (m === 'PUT' && sub === 'shares' && !target) {
       const b = await readJson(req), email = String(b.email || '').trim().toLowerCase(), perm = b.permission;
       if (perm !== 'view' && perm !== 'download') return err(res, 400, 'Permission must be view or download');
-      const t = q('SELECT * FROM users WHERE email=? AND email_verified=1').get(email);
+      const t = q(`SELECT * FROM users WHERE email=?${otpOn() ? ' AND email_verified=1' : ''}`).get(email);
       if (!t) return err(res, 404, 'No TrustVault account uses that email');
       if (t.id === a.doc.owner_id) return err(res, 400, 'The owner already has full access');
       tx(() => {
@@ -306,7 +340,7 @@ function createApp({ dataDir, adminEmails = [], secureCookie = false, trustProxy
   }
 
   const server = http.createServer(async (req, res) => {
-    res.setHeader('X-Content-Type-Options', 'nosniff'); res.setHeader('X-Frame-Options', 'DENY'); res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Content-Type-Options', 'nosniff'); res.setHeader('X-Frame-Options', 'DENY'); res.setHeader('Referrer-Policy', 'no-referrer'); res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()'); res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
     // PDFs are drawn onto <canvas> by the bundled pdf.js (no iframe/object), so nothing here needs to be framed. 'wasm-unsafe-eval' is only for pdf.js's JPEG2000/JBIG2 decoders.
     res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; img-src 'self' blob: data:; font-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; connect-src 'self' blob:; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
     if (secureCookie) res.setHeader('Strict-Transport-Security', 'max-age=31536000');

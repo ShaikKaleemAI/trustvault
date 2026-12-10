@@ -7,7 +7,7 @@ let base, server, db, verifyChain; const jar = {}, mails = [];
 const PW = 'Correct-Horse-9';
 test.before(async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-'));
-  ({ server, db, verifyChain } = createApp({ dataDir: dir, adminEmails: ['admin@x.com'], mailer: { sendOtp: async (m) => { mails.push(m); } } }));
+  ({ server, db, verifyChain } = createApp({ dataDir: dir, adminEmails: ['admin@x.com'], registerLimit: 10, mailer: { sendOtp: async (m) => { mails.push(m); } } }));
   await new Promise((r) => server.listen(0, r)); base = `http://127.0.0.1:${server.address().port}`;
 });
 test.after(() => server.close());

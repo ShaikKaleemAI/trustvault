@@ -7,6 +7,8 @@ services:
     envVars:
       - key: TRUST_PROXY     # Render terminates TLS in front of the app
         value: "1"
+      - key: REQUIRE_EMAIL_OTP   # true = email codes at sign-up (needs Brevo); false = instant sign-up
+        value: "false"
       - key: BREVO_API_KEY
         sync: false
       - key: BREVO_SENDER_EMAIL
