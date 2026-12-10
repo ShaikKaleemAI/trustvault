@@ -76,12 +76,12 @@ function authView(mode) {
   if (mode === 'forgot') return authLayout(mode, html`<form class="auth-form" data-form="forgot" novalidate><h1>Forgot password?</h1><p class="lead">Enter your email and we’ll send a code to reset it.</p>
     ${emailField(pend.email || '')}<p class="err" id="formerr" role="alert"></p>${submitBtn('Send reset code')}<p class="alt"><a href="#/signin">Back to sign in</a></p></form>`);
   if (mode === 'reset') return authLayout(mode, html`<form class="auth-form" data-form="reset" novalidate><h1>Reset password</h1>
-    <p class="lead">Enter the code we sent to <b class="brk">${pend.email}</b> and choose a new password.</p>${otpBoxes}
+    <p class="lead">If an account exists for <b class="brk">${pend.email}</b>, we’ve emailed a 6-digit code. Check Spam or Promotions too. No account yet? <a href="#/register">Create one</a>.</p>${otpBoxes}
     <div style="height:18px"></div>${pwField('pw', 'password', 'New password', 'Create a new password', 'new-password')}${meterBox}${pwField('pw2', 'confirm', 'Confirm new password', 'Re-enter your new password', 'new-password')}${matchBox}
     <p class="err" id="formerr" role="alert"></p>${submitBtn('Update password')}${resendLine}<p class="alt"><a href="#/signin">Back to sign in</a></p></form>`);
   return authLayout('signin', html`<form class="auth-form" data-form="signin" novalidate><h1>Sign in</h1><p class="lead">Welcome back. Your documents are waiting.</p>
     ${emailField()}${pwField('pw', 'password', 'Password', 'Enter your password', 'current-password')}
-    <div class="rowline"><a href="#/forgot">Forgot password?</a></div>
+    ${S.cfg?.reset ? html`<div class="rowline"><a href="#/forgot">Forgot password?</a></div>` : ''}
     <p class="err" id="formerr" role="alert"></p>${submitBtn('Sign in')}
     <p class="alt">Don’t have an account? <a href="#/register">Create account</a></p></form>`);
 }
@@ -169,13 +169,15 @@ const describe = (e) => {
     case 'download': return html`<b>${who}</b> downloaded ${doc || 'the document'}`;
     case 'delete': return html`<b>${who}</b> deleted ${doc}`;
     case 'login': return html`<b>${who}</b> signed in`;
+    case 'settings_changed': return html`<b>${who}</b> changed a setting: ${e.detail}`;
+    case 'admin_granted': return html`<b>${who}</b> was made an admin (${e.detail})`;
     case 'email_verified': return html`<b>${who}</b> verified their email`;
     case 'password_reset': return html`<b>${who}</b> reset their password`;
     case 'login_failed': return html`Failed sign-in attempt (${e.detail})`;
     default: return html`<b>${who}</b> ${e.action}`;
   }
 };
-const evIcon = { upload: 'upload', share: 'add-colleague', revoke: 'close', view: 'view', download: 'download', delete: 'delete', login: 'account', login_failed: 'lock', email_verified: 'success', password_reset: 'lock' };
+const evIcon = { upload: 'upload', share: 'add-colleague', revoke: 'close', view: 'view', download: 'download', delete: 'delete', login: 'account', login_failed: 'lock', settings_changed: 'account', admin_granted: 'account', email_verified: 'success', password_reset: 'lock' };
 function trailView(t, compact) {
   if (!t) return skeleton;
   if (!t.length) return html`<div class="empty"><img src="/assets/Artwork/file-stack.webp" alt=""><h2>No activity yet</h2></div>`;
@@ -187,7 +189,14 @@ function activityView() {
   return html`<div class="head"><h1>Activity</h1>${v ? html`<span class="verify ${v.ok ? '' : 'bad'}">${ic(v.ok ? 'success' : 'lock', 'sm')}${v.ok ? `Audit trail verified · ${v.count} entries` : `Tampering detected at entry #${v.brokenAt}`}</span>` : ''}</div><p class="sub" style="margin-bottom:8px">Append-only record of security-relevant actions on your documents.</p>${trailView(S.trail)}`;
 }
 function accountView() {
+  const st = S.settings, on = st?.email_otp;
+  const panel = S.user.role === 'admin' && st ? html`<section class="setting" aria-labelledby="sethead"><div class="row2"><div><h2 id="sethead">Sign-up verification</h2>
+    <span class="modebadge ${on ? 'live' : 'test'}">${on ? 'Verified mode · email code required' : 'Testing mode · instant sign-up'}</span></div>
+    <button class="switch" role="switch" aria-checked="${on ? 'true' : 'false'}" aria-label="Require an email code at sign-up" data-act="toggleotp" ${!on && !st.email_configured ? 'disabled' : ''}></button></div>
+    <p class="sub" style="margin-top:10px">${on ? 'New accounts must enter a 6-digit code sent to their email before they can sign in. Existing accounts are not affected.' : 'Anyone can create an account straight away, with no email step. Use this while people are testing the app.'}</p>
+    <p class="sub">Email delivery: <b>${st.email_configured ? 'ready' : 'not set up on this server'}</b>${st.changed_by ? ` · last changed by ${st.changed_by}` : ''}. Changes are recorded in the audit log.</p></section>` : '';
   return html`<div class="head"><h1>Account</h1></div><div class="person"><span class="av" style="width:56px;height:56px;font-size:18px">${initials(S.user.name)}</span><div class="grow"><div class="nm">${S.user.name}</div><div class="sub">${S.user.email}${S.user.role === 'admin' ? ' · Admin' : ''}</div></div></div>
+  ${panel}
   <p style="margin-top:24px"><button class="btn ghost block" data-act="logout">${ic('sign-out')}Sign out</button></p>`;
 }
 
@@ -229,15 +238,25 @@ async function readerView(id) {
 }
 /* PDFs are painted onto canvases by the bundled pdf.js. No <iframe>/<object>, so nothing can be "blocked", and a view-only reader never gets a browser download button. */
 async function showPdf(buf, my, draw) {
-  let doc, task;
-  try {
-    const pdfjs = await import(PDFJS + 'pdf.min.mjs'); pdfjs.GlobalWorkerOptions.workerSrc = PDFJS + 'pdf.worker.min.mjs';
-    task = pdfjs.getDocument({ data: new Uint8Array(buf), wasmUrl: PDFJS + 'wasm/', cMapUrl: PDFJS + 'cmaps/', cMapPacked: true, standardFontDataUrl: PDFJS + 'standard_fonts/', iccUrl: PDFJS + 'iccs/', isEvalSupported: false, enableXfa: false });
-    doc = await task.promise;
-  } catch (e) {
-    if (task) Promise.resolve(task.destroy()).catch(() => {});
+  // Try the modern pdf.js first; if this phone's browser is too old for it (or it fails to load), retry with the legacy build that ships its own polyfills.
+  let doc, task, lastErr;
+  for (const base of [PDFJS, '/vendor/pdfjs-legacy/']) {
+    task = null;
+    try {
+      const pdfjs = await import(base + 'pdf.min.mjs'); pdfjs.GlobalWorkerOptions.workerSrc = base + 'pdf.worker.min.mjs';
+      task = pdfjs.getDocument({ data: new Uint8Array(buf.slice(0)), wasmUrl: PDFJS + 'wasm/', cMapUrl: PDFJS + 'cmaps/', cMapPacked: true, standardFontDataUrl: PDFJS + 'standard_fonts/', iccUrl: PDFJS + 'iccs/', isEvalSupported: false, enableXfa: false });
+      doc = await task.promise; break;
+    } catch (e) {
+      lastErr = e; if (task) Promise.resolve(task.destroy()).catch(() => {}); doc = null;
+      if (e && (e.name === 'PasswordException' || e.name === 'InvalidPDFException')) break;   // a genuinely bad or locked file: the other build can't help
+    }
+  }
+  if (!doc) {
     if (my !== tok) return;
-    return draw(state('session-lock', e && e.name === 'PasswordException' ? 'Password-protected PDF' : 'Couldn’t display this PDF', e && e.name === 'PasswordException' ? 'Encrypted PDFs can’t be previewed here.' : 'The file may be damaged.'));
+    const e = lastErr || {}, locked = e.name === 'PasswordException', bad = e.name === 'InvalidPDFException';
+    const detail = `${e.name || 'Error'}: ${String(e.message || e).slice(0, 140)}`;
+    return draw(state('session-lock', locked ? 'Password-protected PDF' : 'Couldn’t display this PDF', locked ? 'Encrypted PDFs can’t be previewed here.' : bad ? 'This file doesn’t look like a valid PDF.' : 'Your browser couldn’t draw this file. Try updating Chrome, or open it from another browser.',
+      html`<code class="errdetail">${detail}</code>`));
   }
   if (my !== tok) { Promise.resolve(task.destroy()).catch(() => {}); return; }
   releasePdf(); pdfDoc = doc; pdfTask = task;
@@ -349,6 +368,7 @@ const path = () => location.hash.slice(1) || '/';
 async function route() {
   const p = path(), my = ++tok; clearInterval(poll); if (blobUrl && !p.startsWith('/read/')) { URL.revokeObjectURL(blobUrl); blobUrl = null; } if (!p.startsWith('/read/')) releasePdf();
   const root = $('#app');
+  if (!S.cfg) S.cfg = await api('GET', '/api/config').catch(() => ({ otp: false, reset: false }));
   if (!S.user && !S.expired && !S.checked) { try { S.user = (await api('GET', '/api/me')).user; } catch {} S.checked = true; if (my !== tok) return; }
   if (p === '/expired' || (S.expired && !S.user && !AUTH_ROUTES[p])) {
     root.innerHTML = html`<div class="state" style="min-height:100%">${state('session-lock', 'Your session has expired', 'For your security, please sign in again.', html`<a class="btn" href="#/signin" data-act="resetexp">Sign in again</a>`)}</div>`.s; return;
@@ -370,7 +390,11 @@ async function route() {
     poll = setInterval(() => { if (!document.hidden && !$('#overlay').firstChild) loadDocs().then(() => { const l = $('#list'); if (l && my === tok) l.innerHTML = listView(w).s; }).catch(() => {}); }, 15000);
     return;
   }
-  if (p === '/account') { root.innerHTML = shell('account', accountView()).s; return; }
+  if (p === '/account') {
+    root.innerHTML = shell('account', accountView()).s;
+    if (S.user.role === 'admin') api('GET', '/api/admin/settings').then((s) => { S.settings = s; if (my === tok && $('#main')) $('#main').innerHTML = accountView().s; }).catch(() => {});
+    return;
+  }
   if (p === '/activity') {
     S.trail = null; S.verify = null; root.innerHTML = shell('activity', activityView()).s; bindSearch();
     const [t, v] = await Promise.all([api('GET', '/api/audit?limit=200').catch(() => null), api('GET', '/api/audit/verify').catch(() => null)]);
@@ -399,6 +423,7 @@ const A = {
   eye: (el) => { const i = el.previousElementSibling, show = i.type === 'password'; i.type = show ? 'text' : 'password'; el.classList.toggle('on', show); el.setAttribute('aria-pressed', show); el.setAttribute('aria-label', show ? 'Hide password' : 'Show password'); },
   resend: async (el) => { const p = S.pending; if (!p || Date.now() < p.resendAt) return; el.disabled = true; try { await api('POST', p.purpose === 'reset' ? '/api/auth/forgot' : '/api/auth/resend', { email: p.email }); setPending(p.email, p.purpose, 60); toast('A new code is on its way'); otpEls().forEach((x) => { x.value = ''; }); otpEls()[0]?.focus(); } catch (e) { toast(e.message, true); } tickResend(); },
   changeemail: () => { const reset = S.pending?.purpose === 'reset'; clearPending(); go(reset ? '/forgot' : '/register'); },
+  toggleotp: async (el) => { const next = !S.settings.email_otp; el.disabled = true; try { S.settings = await api('PUT', '/api/admin/settings', { email_otp: next }); toast(next ? 'Verified mode on: new accounts need an email code' : 'Testing mode on: instant sign-up'); } catch (ex) { toast(ex.message, true); } $('#main').innerHTML = accountView().s; },
   pdfzoom: (el) => { pdfZoom = Math.min(3, Math.max(0.5, pdfZoom + Number(el.dataset.d))); layoutPdf(); },
   upload: () => { S.uploads = []; uploadDialog(); }, choose: () => picker.click(), retryup: (el) => { const u = S.uploads.find((x) => x.id === el.dataset.id); if (u) sendUpload(u); },
   open: (el) => go((el.dataset.shared ? '/read/' : '/doc/') + el.dataset.id),
@@ -438,7 +463,8 @@ document.addEventListener('submit', async (e) => {
     if (kind === 'share') {
       const r = await api('PUT', `/api/documents/${f.dataset.id}/shares`, data); S.doc = r.document; $('#main').innerHTML = docView(S.doc, 'people').s; toast('Access granted'); loadDocs().catch(() => {});
     } else if (kind === 'register') {
-      const r = await api('POST', '/api/auth/register', data); setPending(r.email, 'verify', r.resend_in); go('/verify');
+      const r = await api('POST', '/api/auth/register', data);
+      if (r.verify) { setPending(r.email, 'verify', r.resend_in); go('/verify'); } else { S.user = r.user; S.expired = false; S.loaded = false; toast('Account created. Welcome to TrustVault!'); go('/files'); }
     } else if (kind === 'signin') {
       try { S.user = (await api('POST', '/api/auth/login', data)).user; S.expired = false; S.loaded = false; go('/files'); }
       catch (ex) { if (ex.data?.needs_verification) { setPending(ex.data.email || data.email, 'verify', 60); go('/verify'); toast('Verify your email to continue'); } else throw ex; }

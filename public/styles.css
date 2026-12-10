@@ -187,3 +187,15 @@ label{display:block;font-weight:600;margin:0 0 6px;font-size:14px}
 @media (min-width:1500px){.main>*{max-width:1120px}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 .mobile-search{margin:4px 0 10px;max-width:none}
+
+.errdetail{display:block;max-width:100%;margin-top:4px;padding:8px 12px;border-radius:8px;background:#fff;border:1px solid var(--line);font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;color:var(--mut);overflow-wrap:anywhere;text-align:left}
+.lead a{color:var(--g);font-weight:600;text-decoration:underline}
+
+/* admin setting card + switch */
+.setting{margin-top:24px;padding:18px;border:1px solid var(--line);border-radius:16px;background:#fff;box-shadow:var(--shadow)}
+.setting h2{font-size:17px;margin-bottom:6px}.setting .row2{display:flex;gap:16px;align-items:center;justify-content:space-between}
+.modebadge{display:inline-block;padding:3px 10px;border-radius:999px;font-size:13px;font-weight:600}.modebadge.test{background:#fff4d6;color:#7a5600}.modebadge.live{background:var(--g-soft);color:#14532d}
+.switch{position:relative;width:52px;height:30px;border-radius:999px;background:#c9d4ce;flex:none;transition:background .2s}
+.switch::after{content:"";position:absolute;top:3px;left:3px;width:24px;height:24px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.3);transition:transform .2s}
+.switch[aria-checked=true]{background:var(--g)}.switch[aria-checked=true]::after{transform:translateX(22px)}
+.switch[disabled]{opacity:.45;cursor:not-allowed}
