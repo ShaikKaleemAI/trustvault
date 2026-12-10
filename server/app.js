@@ -1,9 +1,14 @@
 'use strict';
 const http = require('node:http'), fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
+const PwStrength = require('../public/strength.js');
+const { createMailer } = require('./mailer');
 
 const MAX_UPLOAD = 25 * 1024 * 1024, SESSION_MS = 8 * 3600 * 1000;
-const PREVIEW = { pdf: 'application/pdf', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', txt: 'text/plain; charset=utf-8', md: 'text/plain; charset=utf-8', csv: 'text/plain; charset=utf-8', log: 'text/plain; charset=utf-8' };
+const TEXT = 'text/plain; charset=utf-8';
+// Everything text-like (including HTML and source code) is previewed as *plain text* so it is shown, never executed.
+const PREVIEW = { pdf: 'application/pdf', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' };
+for (const e of 'txt md csv tsv log json xml yaml yml toml ini env conf html htm xhtml css scss less js mjs cjs jsx ts tsx vue svelte py java kt c h cpp hpp cs go rs rb php swift sh bash bat ps1 sql r m tex rtf svg'.split(' ')) PREVIEW[e] = TEXT;
 const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
 const uid = () => crypto.randomUUID();
 const now = () => new Date().toISOString();
@@ -16,7 +21,7 @@ function checkPw(pw, stored) {
   return crypto.timingSafeEqual(got, Buffer.from(h, 'hex'));
 }
 
-function createApp({ dataDir, adminEmails = [], secureCookie = false, trustProxy = false }) {
+function createApp({ dataDir, adminEmails = [], secureCookie = false, trustProxy = false, mailer = createMailer({ production: secureCookie }) }) {
   fs.mkdirSync(path.join(dataDir, 'uploads'), { recursive: true });
   const db = new DatabaseSync(path.join(dataDir, 'trustvault.db'));
   db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;');
@@ -50,8 +55,43 @@ function createApp({ dataDir, adminEmails = [], secureCookie = false, trustProxy
     return { ok: true, count: n };
   }
 
+  // ---- email one-time codes (OTP) ----
+  const OTP_TTL = 10 * 60000, OTP_TRIES = 5, OTP_GAP = 60000, OTP_PER_HOUR = 6;
+  const otpHash = (email, salt, code) => sha(`${salt}|${email}|${code}`);
+  function issueOtp(email, purpose) {
+    const t = Date.now(), last = q('SELECT created_at FROM otp_codes WHERE email=? AND purpose=? ORDER BY id DESC LIMIT 1').get(email, purpose);
+    if (last && t - Date.parse(last.created_at) < OTP_GAP) return { wait: Math.ceil((OTP_GAP - (t - Date.parse(last.created_at))) / 1000) };
+    if (q('SELECT COUNT(*) c FROM otp_codes WHERE email=? AND purpose=? AND created_at>?').get(email, purpose, new Date(t - 3600000).toISOString()).c >= OTP_PER_HOUR) return { wait: 3600 };
+    const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0'), salt = crypto.randomBytes(8).toString('hex'); let id;
+    tx(() => {
+      q('UPDATE otp_codes SET used_at=? WHERE email=? AND purpose=? AND used_at IS NULL').run(now(), email, purpose);
+      id = q('INSERT INTO otp_codes (email,purpose,code_hash,salt,expires_at,created_at) VALUES (?,?,?,?,?,?)').run(email, purpose, otpHash(email, salt, code), salt, new Date(t + OTP_TTL).toISOString(), now()).lastInsertRowid;
+    });
+    return { code, id };
+  }
+  function checkOtp(email, purpose, code) {
+    const r = q('SELECT * FROM otp_codes WHERE email=? AND purpose=? AND used_at IS NULL ORDER BY id DESC LIMIT 1').get(email, purpose);
+    if (!r || r.expires_at < now()) return { status: 'expired' };
+    if (r.attempts >= OTP_TRIES) return { status: 'locked' };
+    q('UPDATE otp_codes SET attempts=attempts+1 WHERE id=?').run(r.id);
+    if (!crypto.timingSafeEqual(Buffer.from(otpHash(email, r.salt, code), 'hex'), Buffer.from(r.code_hash, 'hex'))) return { status: 'bad', left: OTP_TRIES - r.attempts - 1 };
+    q('UPDATE otp_codes SET used_at=? WHERE id=?').run(now(), r.id);
+    return { status: 'ok' };
+  }
+  async function sendCode(u, purpose) {   // returns { wait } when throttled; throws if the email provider fails (the unsent code is discarded so the user can retry)
+    const o = issueOtp(u.email, purpose); if (o.wait) return o;
+    try { await mailer.sendOtp({ to: u.email, name: u.name, code: o.code, purpose, minutes: OTP_TTL / 60000 }); }
+    catch (e) { q('DELETE FROM otp_codes WHERE id=?').run(o.id); throw e; }
+    return { sent: true };
+  }
+  const mailFail = (res, e) => (e.code === 'EMAIL_NOT_CONFIGURED' ? err(res, 503, 'Email delivery is not set up on this server yet') : err(res, 502, 'We couldn’t send the email just now. Please try again in a minute.'));
+  const otpFail = (res, r) => r.status === 'locked' ? err(res, 429, 'Too many wrong attempts. Request a new code.')
+    : r.status === 'expired' ? err(res, 400, 'That code has expired. Request a new one.')
+    : err(res, 400, `That code isn’t right${r.left > 0 ? ` — ${r.left} ${r.left === 1 ? 'try' : 'tries'} left` : ''}`);
+  const throttle = (map, key, max, ms) => { const a = (map.get(key) || []).filter((t) => Date.now() - t < ms); if (a.length >= max) return false; a.push(Date.now()); map.set(key, a); return true; };
+
   // ---- helpers ----
-  const fails = new Map(), regs = new Map();
+  const fails = new Map(), regs = new Map(), misc = new Map();
   // Behind a proxy every request shares the proxy's address, so rate limits would hit everyone at once. Take the rightmost X-Forwarded-For hop (appended by our own proxy, not spoofable by the client).
   const clientIp = (req) => (trustProxy && req.headers['x-forwarded-for'] ? String(req.headers['x-forwarded-for']).split(',').pop().trim() : req.socket.remoteAddress);
   const send = (res, code, obj, headers = {}) => { const b = JSON.stringify(obj); res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers }); res.end(b); };
@@ -98,11 +138,43 @@ function createApp({ dataDir, adminEmails = [], secureCookie = false, trustProxy
       const b = await readJson(req); const name = cleanName(b.name), email = String(b.email || '').trim().toLowerCase(), pw = String(b.password || '');
       if (!name) return err(res, 400, 'Enter your full name');
       if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) || email.length > 200) return err(res, 400, 'Enter a valid email address');
-      if (pw.length < 8 || pw.length > 200) return err(res, 400, 'Password must be at least 8 characters');
-      if (q('SELECT 1 FROM users WHERE email=?').get(email)) return err(res, 409, 'An account with this email already exists');
-      const u = { id: uid(), name, email, role: admins.has(email) ? 'admin' : 'user' };
-      q('INSERT INTO users VALUES (?,?,?,?,?,?)').run(u.id, name, email, hashPw(pw), u.role, now());
+      const bad = PwStrength.problem(pw, { name, email }); if (bad) return err(res, 400, bad);
+      if (b.confirm !== pw) return err(res, 400, 'The two passwords don’t match');
+      const ex = q('SELECT * FROM users WHERE email=?').get(email);
+      if (ex && ex.email_verified) return err(res, 409, 'An account with this email already exists');
+      let u;
+      if (ex) { q('UPDATE users SET name=?, pw_hash=? WHERE id=?').run(name, hashPw(pw), ex.id); u = { ...ex, name }; }   // an unverified sign-up can be redone; it grants nothing until the code is confirmed
+      else { u = { id: uid(), name, email, role: admins.has(email) ? 'admin' : 'user' }; q('INSERT INTO users (id,name,email,pw_hash,role,created_at,email_verified) VALUES (?,?,?,?,?,?,0)').run(u.id, name, email, hashPw(pw), u.role, now()); }
+      let s; try { s = await sendCode(u, 'verify'); } catch (e) { return mailFail(res, e); }
+      return send(res, 202, { verify: true, email, resend_in: s.wait || 60 });
+    }
+    if (m === 'POST' && p === '/api/auth/verify') {
+      const b = await readJson(req), email = String(b.email || '').trim().toLowerCase(), code = String(b.code || '').replace(/\s/g, '');
+      if (!/^\d{6}$/.test(code)) return err(res, 400, 'Enter the 6-digit code');
+      const u = q('SELECT * FROM users WHERE email=?').get(email);
+      if (!u || u.email_verified) return err(res, 400, 'That code has expired. Request a new one.');
+      const r = checkOtp(email, 'verify', code); if (r.status !== 'ok') return otpFail(res, r);
+      tx(() => { q('UPDATE users SET email_verified=1 WHERE id=?').run(u.id); audit({ actor_id: u.id, actor_name: u.name, action: 'email_verified' }); });
       return startSession(req, res, u, 201);
+    }
+    if (m === 'POST' && (p === '/api/auth/resend' || p === '/api/auth/forgot')) {
+      if (!throttle(misc, 'mail|' + clientIp(req), 20, 3600000)) return err(res, 429, 'Too many requests. Try again later.');
+      const b = await readJson(req), email = String(b.email || '').trim().toLowerCase(), u = q('SELECT * FROM users WHERE email=?').get(email);
+      const purpose = p.endsWith('/forgot') ? 'reset' : 'verify';
+      if (u && (purpose === 'reset' || !u.email_verified)) { try { await sendCode(u, purpose); } catch (e) { return mailFail(res, e); } }
+      return send(res, 200, { ok: true, resend_in: 60 });   // same answer whether or not the account exists
+    }
+    if (m === 'POST' && p === '/api/auth/reset') {
+      const b = await readJson(req), email = String(b.email || '').trim().toLowerCase(), code = String(b.code || '').replace(/\s/g, ''), pw = String(b.password || '');
+      if (!/^\d{6}$/.test(code)) return err(res, 400, 'Enter the 6-digit code');
+      const u = q('SELECT * FROM users WHERE email=?').get(email);
+      const bad = PwStrength.problem(pw, { name: u && u.name, email }); if (bad) return err(res, 400, bad);
+      if (b.confirm !== pw) return err(res, 400, 'The two passwords don’t match');
+      if (!u) return err(res, 400, 'That code has expired. Request a new one.');
+      const r = checkOtp(email, 'reset', code); if (r.status !== 'ok') return otpFail(res, r);
+      tx(() => { q('UPDATE users SET pw_hash=?, email_verified=1 WHERE id=?').run(hashPw(pw), u.id); q('DELETE FROM sessions WHERE user_id=?').run(u.id); audit({ actor_id: u.id, actor_name: u.name, action: 'password_reset' }); });
+      fails.clear();
+      return send(res, 200, { ok: true });
     }
     if (m === 'POST' && p === '/api/auth/login') {
       const b = await readJson(req); const email = String(b.email || '').trim().toLowerCase(), key = `${clientIp(req)}|${email}`;
@@ -111,6 +183,7 @@ function createApp({ dataDir, adminEmails = [], secureCookie = false, trustProxy
       const ok = checkPw(String(b.password || ''), u ? u.pw_hash : DUMMY) && u;
       if (!ok) { const n = (f && Date.now() - f.t < 15 * 60000 ? f.n : 0) + 1; fails.set(key, { n, t: Date.now() }); if (u && (n === 1 || n === 5)) tx(() => audit({ actor_id: u.id, actor_name: u.name, action: 'login_failed', detail: n === 5 ? 'account locked for 15 minutes' : 'incorrect password' })); return err(res, 401, 'Incorrect email or password'); }
       fails.delete(key);
+      if (!u.email_verified) { try { await sendCode(u, 'verify'); } catch {} return send(res, 403, { error: 'Please verify your email to continue. We’ve sent you a new code.', needs_verification: true, email }); }
       return startSession(req, res, u, 200);
     }
     const user = sessionUser(req);
@@ -150,7 +223,7 @@ function createApp({ dataDir, adminEmails = [], secureCookie = false, trustProxy
     if (m === 'PUT' && sub === 'shares' && !target) {
       const b = await readJson(req), email = String(b.email || '').trim().toLowerCase(), perm = b.permission;
       if (perm !== 'view' && perm !== 'download') return err(res, 400, 'Permission must be view or download');
-      const t = q('SELECT * FROM users WHERE email=?').get(email);
+      const t = q('SELECT * FROM users WHERE email=? AND email_verified=1').get(email);
       if (!t) return err(res, 404, 'No TrustVault account uses that email');
       if (t.id === a.doc.owner_id) return err(res, 400, 'The owner already has full access');
       tx(() => {
@@ -220,21 +293,22 @@ function createApp({ dataDir, adminEmails = [], secureCookie = false, trustProxy
 
   // ---- static files ----
   const PUB = path.join(__dirname, '..', 'public');
-  const TYPES = { html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8', png: 'image/png', json: 'application/json', webmanifest: 'application/manifest+json', ico: 'image/x-icon' };
+  const TYPES = { html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8', png: 'image/png', json: 'application/json', webmanifest: 'application/manifest+json', ico: 'image/x-icon', mjs: 'text/javascript; charset=utf-8', wasm: 'application/wasm', webp: 'image/webp', svg: 'image/svg+xml', bcmap: 'application/octet-stream', pfb: 'application/octet-stream', ttf: 'font/ttf' };
   function serveStatic(req, res, url) {
     let rel = decodeURIComponent(url.pathname); if (rel === '/') rel = '/index.html';
     const file = path.normalize(path.join(PUB, rel));
     if (!file.startsWith(PUB + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) { rel = '/index.html'; return serveStaticFile(res, path.join(PUB, 'index.html'), 'html', false); }
-    serveStaticFile(res, file, extOf(file), rel.startsWith('/assets/'));
+    serveStaticFile(res, file, extOf(file), rel.startsWith('/assets/') || rel.startsWith('/vendor/'));
   }
   function serveStaticFile(res, file, ext, longCache) {
-    res.writeHead(200, { 'Content-Type': TYPES[ext] || 'application/octet-stream', 'Cache-Control': longCache ? 'public, max-age=86400' : 'no-cache' });
+    res.writeHead(200, { 'Content-Type': TYPES[ext] || 'application/octet-stream', 'Cache-Control': longCache ? 'public, max-age=604800' : 'no-cache' });
     const st = fs.createReadStream(file); st.on('error', () => res.destroy()); st.pipe(res);
   }
 
   const server = http.createServer(async (req, res) => {
     res.setHeader('X-Content-Type-Options', 'nosniff'); res.setHeader('X-Frame-Options', 'DENY'); res.setHeader('Referrer-Policy', 'no-referrer');
-    res.setHeader('Content-Security-Policy', "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; frame-src blob:; object-src blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
+    // PDFs are drawn onto <canvas> by the bundled pdf.js (no iframe/object), so nothing here needs to be framed. 'wasm-unsafe-eval' is only for pdf.js's JPEG2000/JBIG2 decoders.
+    res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; img-src 'self' blob: data:; font-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; connect-src 'self' blob:; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
     if (secureCookie) res.setHeader('Strict-Transport-Security', 'max-age=31536000');
     try {
       const url = new URL(req.url, 'http://x');

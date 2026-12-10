@@ -7,6 +7,12 @@ services:
     envVars:
       - key: TRUST_PROXY     # Render terminates TLS in front of the app
         value: "1"
+      - key: BREVO_API_KEY
+        sync: false
+      - key: BREVO_SENDER_EMAIL
+        sync: false
+      - key: BREVO_SENDER_NAME
+        value: TrustVault
       - key: ADMIN_EMAILS    # comma-separated; these emails become admins when they register
         sync: false
     disk:

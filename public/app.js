@@ -27,7 +27,7 @@ async function api(method, url, body) {
   catch { throw Object.assign(new Error('You appear to be offline'), { status: 0 }); }
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 && S.user && !url.includes('/auth/')) { S.user = null; S.expired = true; go('/expired'); }
-  if (!res.ok) throw Object.assign(new Error(data.error || 'Something went wrong'), { status: res.status });
+  if (!res.ok) throw Object.assign(new Error(data.error || 'Something went wrong'), { status: res.status, data });
   return data;
 }
 const toast = (m, bad) => { const t = document.createElement('div'); t.className = 'toast' + (bad ? ' bad' : ''); t.innerHTML = html`${ic(bad ? 'close' : 'success')}<span>${m}</span>`.s; $('#toasts').append(t); setTimeout(() => t.remove(), 3500); };
@@ -42,18 +42,73 @@ const match = (d) => !S.q || d.name.toLowerCase().includes(S.q.toLowerCase());
 
 /* ---------- views ---------- */
 const logo = html`<a class="logo" href="#/files"><img src="/assets/Brand/folded-file-192.png" alt="">TrustVault</a>`;
+/* ---------- auth ---------- */
+const PW = window.PwStrength;
+const ART = { signin: 'sign-in-document', register: 'registration-documents', verify: 'session-lock', forgot: 'session-lock', reset: 'session-lock' };
+const POINTS = [['Private by default', 'Only people you add can open a file.'], ['Exact permissions', 'View-only or download — change or revoke any time.'], ['A trail you can trust', 'Every open, download and share is logged.']];
+const eyeBtn = html`<button type="button" class="eyebtn" data-act="eye" aria-label="Show password" aria-pressed="false">${ic('view')}</button>`;
+const pwField = (id, name, label, ph, ac) => html`<div class="field"><label for="${id}">${label}</label><div class="pw"><input class="input" id="${id}" name="${name}" type="password" autocomplete="${ac}" placeholder="${ph}" required>${eyeBtn}</div></div>`;
+const meterBox = html`<div class="meter" id="meter" data-s="0" data-n="0"><div class="segs" aria-hidden="true"><i></i><i></i><i></i><i></i></div><p class="mlabel" id="mlabel" aria-live="polite">Use 8+ characters with a mix of letters, numbers and symbols</p><p class="mtip" id="mtip"></p></div>`;
+const matchBox = html`<p class="match" id="match" aria-live="polite"></p>`;
+const emailField = (v = '') => html`<div class="field"><label for="email">Email</label><input class="input" id="email" name="email" type="email" inputmode="email" autocomplete="email" autocapitalize="off" spellcheck="false" placeholder="Enter your email" value="${v}" required></div>`;
+const otpBoxes = html`<div class="otp" id="otp" role="group" aria-label="6-digit code">${[0, 1, 2, 3, 4, 5].map((i) => html`<input class="otp-d" inputmode="numeric" pattern="[0-9]*" maxlength="${i ? 1 : 6}" autocomplete="${i ? 'off' : 'one-time-code'}" aria-label="Digit ${i + 1}">`)}</div>`;
+const submitBtn = (label) => html`<button class="btn block lg" type="submit"><span class="lbl">${label}</span><span class="dots" aria-hidden="true"></span></button>`;
+function authLayout(mode, inner) {
+  const hero = mode === 'signin' || mode === 'register';
+  return html`<main class="auth"><section class="auth-main"><a class="logo auth-logo" href="#/signin"><img src="/assets/Brand/folded-file-192.png" alt="">TrustVault</a>
+  <div class="auth-card">${hero ? html`<img class="auth-art-m" src="/assets/Artwork/${ART[mode]}.webp" alt="">` : ''}${inner}</div>
+  <p class="auth-foot">${ic('lock', 'sm')}Private by default. Every access is logged.</p></section>
+  <aside class="auth-art" aria-hidden="true"><img src="/assets/Artwork/${ART[mode]}.webp" alt=""><h2>Share documents. Prove who opened them.</h2><ul class="points">${POINTS.map(([t, d]) => html`<li>${ic('success', 'sm')}<div><b>${t}</b><span>${d}</span></div></li>`)}</ul></aside></main>`;
+}
 function authView(mode) {
-  const reg = mode === 'register';
-  return html`<main class="auth"><section class="auth-main"><div class="logo"><img src="/assets/Brand/folded-file-192.png" alt="">TrustVault</div>
-  <img class="auth-art-m" src="/assets/Artwork/${reg ? 'registration-documents' : 'sign-in-document'}.png" alt="">
-  <form class="auth-form" data-form="${mode}" novalidate><h1>${reg ? 'Create account' : 'Sign in'}</h1>
-  ${reg ? html`<div class="field"><label for="name">Full name</label><input class="input" id="name" name="name" autocomplete="name" placeholder="Enter your full name" required></div>` : ''}
-  <div class="field"><label for="email">Email</label><input class="input" id="email" name="email" type="email" autocomplete="email" placeholder="Enter your email" required></div>
-  <div class="field"><label for="pw">Password</label><div class="pw"><input class="input" id="pw" name="password" type="password" autocomplete="${reg ? 'new-password' : 'current-password'}" placeholder="${reg ? 'Create a password (8+ characters)' : 'Enter your password'}" required><button type="button" data-act="eye" aria-label="Show password">${ic('view')}</button></div></div>
-  <p class="err" id="formerr" role="alert"></p>
-  <button class="btn block" type="submit" style="height:48px">${reg ? 'Create account' : 'Sign in'}</button>
-  <p class="alt">${reg ? 'Already have an account?' : 'Don’t have an account?'} <a href="#/${reg ? 'signin' : 'register'}">${reg ? 'Sign in' : 'Create account'}</a></p></form></section>
-  <aside class="auth-art"><img src="/assets/Artwork/${reg ? 'registration-documents' : 'sign-in-document'}.png" alt=""></aside></main>`;
+  const pend = S.pending || {};
+  const resendLine = html`<p class="alt resend" id="resend"></p>`;
+  if (mode === 'register') return authLayout(mode, html`<form class="auth-form" data-form="register" novalidate><h1>Create account</h1><p class="lead">Free, private, and ready in a minute.</p>
+    <div class="field"><label for="name">Full name</label><input class="input" id="name" name="name" autocomplete="name" placeholder="Enter your full name" required></div>
+    ${emailField()}${pwField('pw', 'password', 'Password', 'Create a password (8+ characters)', 'new-password')}${meterBox}
+    ${pwField('pw2', 'confirm', 'Confirm password', 'Re-enter your password', 'new-password')}${matchBox}
+    <p class="err" id="formerr" role="alert"></p>${submitBtn('Create account')}
+    <p class="alt">Already have an account? <a href="#/signin">Sign in</a></p></form>`);
+  if (mode === 'verify') return authLayout(mode, html`<form class="auth-form" data-form="verify" novalidate><h1>Check your email</h1>
+    <p class="lead">We sent a 6-digit code to <b class="brk">${pend.email}</b>. It expires in 10 minutes.</p>${otpBoxes}
+    <p class="err center" id="formerr" role="alert"></p>${submitBtn('Verify email')}${resendLine}
+    <p class="alt"><button type="button" class="link" data-act="changeemail">Wrong email? Start over</button></p></form>`);
+  if (mode === 'forgot') return authLayout(mode, html`<form class="auth-form" data-form="forgot" novalidate><h1>Forgot password?</h1><p class="lead">Enter your email and we’ll send a code to reset it.</p>
+    ${emailField(pend.email || '')}<p class="err" id="formerr" role="alert"></p>${submitBtn('Send reset code')}<p class="alt"><a href="#/signin">Back to sign in</a></p></form>`);
+  if (mode === 'reset') return authLayout(mode, html`<form class="auth-form" data-form="reset" novalidate><h1>Reset password</h1>
+    <p class="lead">Enter the code we sent to <b class="brk">${pend.email}</b> and choose a new password.</p>${otpBoxes}
+    <div style="height:18px"></div>${pwField('pw', 'password', 'New password', 'Create a new password', 'new-password')}${meterBox}${pwField('pw2', 'confirm', 'Confirm new password', 'Re-enter your new password', 'new-password')}${matchBox}
+    <p class="err" id="formerr" role="alert"></p>${submitBtn('Update password')}${resendLine}<p class="alt"><a href="#/signin">Back to sign in</a></p></form>`);
+  return authLayout('signin', html`<form class="auth-form" data-form="signin" novalidate><h1>Sign in</h1><p class="lead">Welcome back. Your documents are waiting.</p>
+    ${emailField()}${pwField('pw', 'password', 'Password', 'Enter your password', 'current-password')}
+    <div class="rowline"><a href="#/forgot">Forgot password?</a></div>
+    <p class="err" id="formerr" role="alert"></p>${submitBtn('Sign in')}
+    <p class="alt">Don’t have an account? <a href="#/register">Create account</a></p></form>`);
+}
+const AUTH_ROUTES = { '/signin': 'signin', '/register': 'register', '/verify': 'verify', '/forgot': 'forgot', '/reset': 'reset' };
+function setPending(email, purpose, secs) { S.pending = { email, purpose, resendAt: Date.now() + (secs || 60) * 1000 }; try { sessionStorage.setItem('tv_pending', JSON.stringify(S.pending)); } catch {} }
+function clearPending() { S.pending = null; try { sessionStorage.removeItem('tv_pending'); } catch {} }
+try { S.pending = JSON.parse(sessionStorage.getItem('tv_pending') || 'null'); } catch { S.pending = null; }
+function updateMeter() {
+  const pw = $('#pw'), m = $('#meter'); if (!pw || !m) return;
+  const r = PW.evaluate(pw.value, { name: $('#name')?.value, email: $('#email')?.value || S.pending?.email });
+  m.dataset.s = r.score; m.dataset.n = r.empty ? 0 : Math.max(1, r.score);
+  $('#mlabel').textContent = r.empty ? 'Use 8+ characters with a mix of letters, numbers and symbols' : `${r.label}${r.ok ? '' : ' — not accepted yet'}`;
+  $('#mtip').textContent = r.empty ? '' : (r.tips[0] || 'Nice — that’s a strong password');
+  updateMatch();
+}
+function updateMatch() {
+  const a = $('#pw')?.value, b = $('#pw2')?.value, el = $('#match'); if (!el) return;
+  if (!b) { el.textContent = ''; el.className = 'match'; return; }
+  const ok = a === b; el.className = 'match ' + (ok ? 'ok' : 'no'); el.textContent = ok ? '✓ Passwords match' : 'Passwords don’t match yet';
+}
+const otpEls = () => [...document.querySelectorAll('.otp-d')], otpValue = () => otpEls().map((i) => i.value).join('');
+function otpFill(from, digits) { const els = otpEls(); [...digits].slice(0, 6 - from).forEach((d, k) => { els[from + k].value = d; }); els[Math.min(5, from + digits.length)].focus(); if (otpValue().length === 6) els[0].form.requestSubmit(); }
+function tickResend() {
+  clearInterval(poll); const el = $('#resend'); if (!el) return;
+  const draw = () => { const left = Math.ceil(((S.pending?.resendAt || 0) - Date.now()) / 1000); const e = $('#resend'); if (!e) return clearInterval(poll);
+    e.innerHTML = left > 0 ? html`Didn’t get it? Resend in <b>${left}s</b>`.s : html`Didn’t get it? <button type="button" class="link" data-act="resend">Resend code</button>`.s; };
+  draw(); poll = setInterval(draw, 1000);
 }
 function shell(active, content, opts = {}) {
   const nav = [['files', 'My documents', 'folder'], ['shared', 'Shared with me', 'shared'], ['activity', 'Activity', 'activity']];
@@ -64,7 +119,7 @@ function shell(active, content, opts = {}) {
   <main class="main" id="main">${content}</main>
   <nav class="tabbar" aria-label="Main">${[['files', 'Library', 'folder', ['files', 'shared']], ['activity', 'Activity', 'activity', ['activity']], ['account', 'Account', 'account', ['account']]].map(([k, l, i, a]) => html`<a href="#/${k}" class="${a.includes(active) ? 'on' : ''}">${ic(i)}${l}</a>`)}</nav></div>`;
 }
-const state = (art, title, msg, btns = '') => html`<div class="state"><img src="/assets/Artwork/${art}.png" alt=""><h1>${title}</h1><p>${msg}</p>${btns}</div>`;
+const state = (art, title, msg, btns = '') => html`<div class="state"><img src="/assets/Artwork/${art}.webp" alt=""><h1>${title}</h1><p>${msg}</p>${btns}</div>`;
 const skeleton = html`<div class="state"><div class="spin" role="status" aria-label="Loading"></div></div>`;
 
 function libraryHead(which) {
@@ -72,14 +127,15 @@ function libraryHead(which) {
   <div class="tabs"><a href="#/files" class="${which === 'files' ? 'on' : ''}">My documents</a><a href="#/shared" class="${which === 'shared' ? 'on' : ''}">Shared with me</a></div>
   <div class="search mobile-search"><img src="/assets/UI-Controls/search.png" class="ic" alt=""><input class="input" data-search placeholder="Search files" aria-label="Search files" value="${S.q}"></div><div id="list">${listView(which)}</div>`;
 }
+const rowSkel = html`<div class="list" aria-busy="true">${[0, 1, 2, 3].map(() => html`<div class="row skel"><i class="sk sq"></i><div><i class="sk ln1"></i><i class="sk ln2"></i></div><span></span><span></span></div>`)}</div>`;
 function listView(which) {
-  if (!S.loaded) return skeleton;
+  if (!S.loaded) return rowSkel;
   const items = (which === 'files' ? S.owned : S.shared).filter(match);
   if (!items.length) {
     if (S.q) return html`<div class="empty"><h2>No matches</h2><p>Nothing named “${S.q}”.</p></div>`;
     return which === 'files'
-      ? html`<div class="empty"><img src="/assets/Artwork/empty-folder.png" alt=""><h2>No documents yet</h2><p>Files you upload stay private until you share them.</p><button class="btn" data-act="upload">${ic('upload')}Upload file</button></div>`
-      : html`<div class="empty"><img src="/assets/Artwork/file-stack.png" alt=""><h2>Nothing shared with you yet</h2><p>When a colleague shares a document, it appears here.</p></div>`;
+      ? html`<div class="empty"><img src="/assets/Artwork/empty-folder.webp" alt=""><h2>No documents yet</h2><p>Files you upload stay private until you share them.</p><button class="btn" data-act="upload">${ic('upload')}Upload file</button></div>`
+      : html`<div class="empty"><img src="/assets/Artwork/file-stack.webp" alt=""><h2>Nothing shared with you yet</h2><p>When a colleague shares a document, it appears here.</p></div>`;
   }
   const head = which === 'files' ? html`<div class="lhead"><span></span><span>Name</span><span>Shared with</span><span></span></div>` : html`<div class="lhead"><span></span><span>Name</span><span>Owner · access</span><span></span></div>`;
   return html`${head}<div class="list" role="list">${items.map((d, i) => html`<div class="row" role="listitem" tabindex="0" style="animation-delay:${Math.min(i, 8) * 30}ms" data-act="open" data-id="${d.id}" data-shared="${which === 'shared' ? 1 : ''}">
@@ -113,14 +169,16 @@ const describe = (e) => {
     case 'download': return html`<b>${who}</b> downloaded ${doc || 'the document'}`;
     case 'delete': return html`<b>${who}</b> deleted ${doc}`;
     case 'login': return html`<b>${who}</b> signed in`;
+    case 'email_verified': return html`<b>${who}</b> verified their email`;
+    case 'password_reset': return html`<b>${who}</b> reset their password`;
     case 'login_failed': return html`Failed sign-in attempt (${e.detail})`;
     default: return html`<b>${who}</b> ${e.action}`;
   }
 };
-const evIcon = { upload: 'upload', share: 'add-colleague', revoke: 'close', view: 'view', download: 'download', delete: 'delete', login: 'account', login_failed: 'lock' };
+const evIcon = { upload: 'upload', share: 'add-colleague', revoke: 'close', view: 'view', download: 'download', delete: 'delete', login: 'account', login_failed: 'lock', email_verified: 'success', password_reset: 'lock' };
 function trailView(t, compact) {
   if (!t) return skeleton;
-  if (!t.length) return html`<div class="empty"><img src="/assets/Artwork/file-stack.png" alt=""><h2>No activity yet</h2></div>`;
+  if (!t.length) return html`<div class="empty"><img src="/assets/Artwork/file-stack.webp" alt=""><h2>No activity yet</h2></div>`;
   let day = '';
   return html`${t.map((e) => { const d = fmtDay(e.ts), h = d !== day ? html`<div class="day">${d}</div>` : ''; day = d; return html`${h}<div class="ev">${ic(evIcon[e.action] || 'activity')}<div class="grow">${describe(e)}${compact || !e.document_name || e.action === 'upload' ? '' : ''}</div><time>${fmtTime(e.ts)}</time></div>`; })}`;
 }
@@ -134,15 +192,17 @@ function accountView() {
 }
 
 /* ---------- reader ---------- */
-let blobUrl = null, zoom = 1;
+let blobUrl = null, zoom = 1, pdfDoc = null, pdfTask = null, pdfZoom = 1; const pageCache = new Map(), PDFJS = '/vendor/pdfjs/';
+const CODE_MAX = 400000, CODE_LINES = 8000;
+const releasePdf = () => { if (pdfTask) { Promise.resolve(pdfTask.destroy()).catch(() => {}); pdfTask = null; } pdfDoc = null; pageCache.clear(); };
 async function readerView(id) {
   const my = ++tok; let d;
   $('#app').innerHTML = html`<div class="reader"><div class="rbar"><button class="iconbtn flat" data-act="back" aria-label="Back">${ic('back')}</button><h2>Loading…</h2></div><div class="stage">${skeleton}</div></div>`.s;
   try { d = (await api('GET', `/api/documents/${encodeURIComponent(id)}`)).document; } catch (e) { return my === tok && unavailable(e.status === 404); }
   if (my !== tok) return;
-  const draw = (body, extra = '') => { $('#app').innerHTML = html`<div class="reader"><div class="rbar"><button class="iconbtn flat" data-act="back" aria-label="Back">${ic('back')}</button><h2>${d.name}</h2>
-   ${extra}${d.can_download ? html`<button class="btn sm" data-act="download" data-id="${d.id}">${ic('download')}Download</button>` : ''}</div>
-   <div class="banner">${ic(d.can_download ? 'download' : 'lock', 'sm')}${d.can_download ? 'You can view and download this document.' : 'View only. Downloading is not available for this document.'}</div><div class="stage" id="stage">${body}</div></div>`.s; };
+  const draw = (body, extra = '', cls = '') => { $('#app').innerHTML = html`<div class="reader"><div class="rbar"><button class="iconbtn flat" data-act="back" aria-label="Back">${ic('back')}</button><h2>${d.name}</h2>
+   ${extra}${d.can_download ? html`<button class="btn sm dl" data-act="download" data-id="${d.id}" aria-label="Download">${ic('download')}<span>Download</span></button>` : ''}</div>
+   <div class="banner">${ic(d.can_download ? 'download' : 'lock', 'sm')}${d.can_download ? 'You can view and download this document.' : 'View only. Downloading is not available for this document.'}</div><div class="stage ${cls}" id="stage">${body}</div></div>`.s; };
   if (!d.can_view) return unavailable(true);
   if (!d.previewable) return draw(state('file-stack', 'No preview available', d.can_download ? 'This file type can’t be previewed. You can download the original.' : 'This file type can’t be previewed.'));
   draw(skeleton);
@@ -152,14 +212,75 @@ async function readerView(id) {
     if (res.status === 401) { S.user = null; S.expired = true; return go('/expired'); }
     if (!res.ok) return unavailable(res.status === 404 || res.status === 403);
     const ext = d.name.split('.').pop().toLowerCase(), ct = res.headers.get('content-type') || '';
-    zoom = 1;
-    if (ct.startsWith('text/')) { const txt = await res.text(); draw(html`<pre>${txt}</pre>`); return; }
+    zoom = 1; pdfZoom = 1;
+    if (ct.startsWith('text/')) {
+      let txt = await res.text(), cut = false; if (my !== tok) return;
+      if (txt.length > CODE_MAX) { txt = txt.slice(0, CODE_MAX); cut = true; }
+      let lines = txt.replace(/\r\n?/g, '\n').split('\n'); if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop(); if (lines.length > CODE_LINES) { lines = lines.slice(0, CODE_LINES); cut = true; }
+      const src = ['html', 'htm', 'xhtml', 'svg'].includes(ext);
+      draw(html`<div class="code"><div class="codebar"><b>${ext.toUpperCase()}</b><span>${lines.length.toLocaleString()} lines${src ? ' · source view, never executed' : ''}${cut ? ' · showing the first part only' : ''}</span></div><pre><code>${lines.map((l) => html`<span class="ln">${l}</span>`)}</code></pre></div>`, '', 'codestage');
+      return;
+    }
+    if (ct === 'application/pdf') return await showPdf(await res.arrayBuffer(), my, draw);
     if (blobUrl) URL.revokeObjectURL(blobUrl);
     blobUrl = URL.createObjectURL(await res.blob());
-    if (ct.startsWith('image/')) draw(html`<img class="doc" id="docimg" src="${blobUrl}" alt="${d.name}">`, html`<button class="iconbtn" data-act="zoom" data-d="-0.25" aria-label="Zoom out">${ic('zoom-out')}</button><button class="iconbtn" data-act="zoom" data-d="0.25" aria-label="Zoom in">${ic('zoom-in')}</button>`);
-    else draw(html`<iframe title="${d.name}" src="${blobUrl}"></iframe>`);
+    draw(html`<img class="doc" id="docimg" src="${blobUrl}" alt="${d.name}">`, html`<button class="iconbtn" data-act="zoom" data-d="-0.25" aria-label="Zoom out">${ic('zoom-out')}</button><button class="iconbtn" data-act="zoom" data-d="0.25" aria-label="Zoom in">${ic('zoom-in')}</button>`);
   } catch { if (my === tok) draw(state('session-lock', 'Couldn’t load the document', 'Check your connection and try again.', html`<button class="btn" data-act="retry">${ic('retry')}Try again</button>`)); }
 }
+/* PDFs are painted onto canvases by the bundled pdf.js. No <iframe>/<object>, so nothing can be "blocked", and a view-only reader never gets a browser download button. */
+async function showPdf(buf, my, draw) {
+  let doc, task;
+  try {
+    const pdfjs = await import(PDFJS + 'pdf.min.mjs'); pdfjs.GlobalWorkerOptions.workerSrc = PDFJS + 'pdf.worker.min.mjs';
+    task = pdfjs.getDocument({ data: new Uint8Array(buf), wasmUrl: PDFJS + 'wasm/', cMapUrl: PDFJS + 'cmaps/', cMapPacked: true, standardFontDataUrl: PDFJS + 'standard_fonts/', iccUrl: PDFJS + 'iccs/', isEvalSupported: false, enableXfa: false });
+    doc = await task.promise;
+  } catch (e) {
+    if (task) Promise.resolve(task.destroy()).catch(() => {});
+    if (my !== tok) return;
+    return draw(state('session-lock', e && e.name === 'PasswordException' ? 'Password-protected PDF' : 'Couldn’t display this PDF', e && e.name === 'PasswordException' ? 'Encrypted PDFs can’t be previewed here.' : 'The file may be damaged.'));
+  }
+  if (my !== tok) { Promise.resolve(task.destroy()).catch(() => {}); return; }
+  releasePdf(); pdfDoc = doc; pdfTask = task;
+  draw(html`<div class="pdf" id="pdf">${Array.from({ length: doc.numPages }, (_, i) => html`<div class="pg" data-n="${i + 1}"><span class="pgspin"></span></div>`)}</div>`,
+    html`<span class="pgno" id="pgno" aria-live="polite">1 / ${doc.numPages}</span><button class="iconbtn" data-act="pdfzoom" data-d="-0.25" aria-label="Zoom out">${ic('zoom-out')}</button><button class="iconbtn" data-act="pdfzoom" data-d="0.25" aria-label="Zoom in">${ic('zoom-in')}</button>`, 'pdfstage');
+  let raf = 0; $('#stage').addEventListener('scroll', () => { cancelAnimationFrame(raf); raf = requestAnimationFrame(renderVisible); }, { passive: true });
+  layoutPdf();
+}
+const getPg = (n) => { if (!pageCache.has(n)) pageCache.set(n, pdfDoc.getPage(n)); return pageCache.get(n); };
+const pdfWidth = () => { const st = $('#stage'); return Math.max(240, Math.min(st.clientWidth - (innerWidth < 820 ? 20 : 48), 900)) * pdfZoom; };
+async function layoutPdf() {
+  const st = $('#stage'); if (!st || !pdfDoc) return;
+  const doc = pdfDoc, w = pdfWidth(), ratio = st.scrollHeight ? st.scrollTop / st.scrollHeight : 0, v = (await getPg(1)).getViewport({ scale: 1 });
+  if (doc !== pdfDoc) return;
+  document.querySelectorAll('.pg').forEach((el) => { el.style.width = w + 'px'; el.style.height = w * (+el.dataset.ar || v.height / v.width) + 'px'; });
+  st.scrollTop = ratio * st.scrollHeight; renderVisible();
+}
+async function renderPdfPage(el) {
+  const w = pdfWidth(); if (el.dataset.w === String(Math.round(w)) || el.dataset.busy) return; el.dataset.busy = 1;
+  const doc = pdfDoc;
+  try {
+    const page = await getPg(+el.dataset.n); if (doc !== pdfDoc) return;
+    const v1 = page.getViewport({ scale: 1 }); let s = (w / v1.width) * Math.min(devicePixelRatio || 1, 2);
+    if (v1.width * s * v1.height * s > 16e6) s = Math.sqrt(16e6 / (v1.width * v1.height));   // keep phones from running out of canvas memory
+    const vp = page.getViewport({ scale: s }), c = document.createElement('canvas'); c.width = Math.floor(vp.width); c.height = Math.floor(vp.height);
+    await page.render({ canvasContext: c.getContext('2d', { alpha: false }), viewport: vp, canvas: c }).promise;
+    if (doc !== pdfDoc) return;
+    el.dataset.ar = v1.height / v1.width; el.style.width = w + 'px'; el.style.height = w * (v1.height / v1.width) + 'px';
+    el.querySelector('canvas')?.remove(); el.append(c); el.dataset.w = Math.round(w); el.classList.add('ready');
+  } catch { /* leave the placeholder; scrolling again retries */ }
+  finally { delete el.dataset.busy; if (doc === pdfDoc && el.dataset.w !== String(Math.round(pdfWidth()))) setTimeout(renderVisible, 30); }
+}
+function renderVisible() {
+  const st = $('#stage'); if (!st || !pdfDoc) return; const sr = st.getBoundingClientRect(), h = st.clientHeight; let cur = 1;
+  document.querySelectorAll('.pg').forEach((el) => {
+    const r = el.getBoundingClientRect(), y = r.top - sr.top;
+    if (y < h * 1.8 && y + r.height > -h * 0.8) renderPdfPage(el);
+    else if ((y > h * 4 || y + r.height < -h * 3) && el.dataset.w) { el.querySelector('canvas')?.remove(); delete el.dataset.w; el.classList.remove('ready'); }
+    if (y < h * 0.4) cur = +el.dataset.n;
+  });
+  const pn = $('#pgno'); if (pn) pn.textContent = `${cur} / ${pdfDoc.numPages}`;
+}
+let rz; addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(() => { if (pdfDoc) layoutPdf(); }, 150); });
 function unavailable(revoked) {
   $('#app').innerHTML = html`<div class="reader"><div class="rbar"><button class="iconbtn flat" data-act="back" aria-label="Back">${ic('back')}</button><h2>Document</h2></div><div class="stage" style="background:#fff">${state('session-lock', 'Document unavailable', revoked ? 'This document is no longer shared with you, or it was deleted.' : 'This document couldn’t be opened.', html`<a class="btn" href="#/files">Back to library</a>`)}</div></div>`.s;
 }
@@ -226,14 +347,21 @@ function confirmDelete(docId) {
 /* ---------- router ---------- */
 const path = () => location.hash.slice(1) || '/';
 async function route() {
-  const p = path(), my = ++tok; clearInterval(poll); if (blobUrl && !p.startsWith('/read/')) { URL.revokeObjectURL(blobUrl); blobUrl = null; }
+  const p = path(), my = ++tok; clearInterval(poll); if (blobUrl && !p.startsWith('/read/')) { URL.revokeObjectURL(blobUrl); blobUrl = null; } if (!p.startsWith('/read/')) releasePdf();
   const root = $('#app');
   if (!S.user && !S.expired && !S.checked) { try { S.user = (await api('GET', '/api/me')).user; } catch {} S.checked = true; if (my !== tok) return; }
-  if (p === '/expired' || (S.expired && !S.user && !['/signin', '/register'].includes(p))) {
+  if (p === '/expired' || (S.expired && !S.user && !AUTH_ROUTES[p])) {
     root.innerHTML = html`<div class="state" style="min-height:100%">${state('session-lock', 'Your session has expired', 'For your security, please sign in again.', html`<a class="btn" href="#/signin" data-act="resetexp">Sign in again</a>`)}</div>`.s; return;
   }
-  if (!S.user) { if (p === '/register') root.innerHTML = authView('register').s; else { if (p !== '/signin') history.replaceState(null, '', '#/signin'); root.innerHTML = authView('signin').s; } return; }
-  if (p === '/signin' || p === '/register' || p === '/') return go('/files');
+  if (!S.user) {
+    let mode = AUTH_ROUTES[p] || 'signin';
+    if ((mode === 'verify' || mode === 'reset') && !S.pending?.email) mode = 'signin';
+    if (p !== '/' + mode) history.replaceState(null, '', '#/' + mode);
+    root.innerHTML = authView(mode).s; scrollTo(0, 0);
+    if (mode === 'verify' || mode === 'reset') { tickResend(); otpEls()[0]?.focus(); } else if (mode === 'forgot') $('#email')?.focus();
+    return;
+  }
+  if (AUTH_ROUTES[p] || p === '/') return go('/files');
   let m;
   if ((m = p.match(/^\/read\/([\w-]+)$/))) return readerView(m[1]);
   if (p === '/files' || p === '/shared') {
@@ -268,7 +396,10 @@ async function refreshDoc(id) { S.doc = (await api('GET', `/api/documents/${enco
 /* ---------- events ---------- */
 const A = {
   scrim: (el, e) => { if (e.target === el) closeOverlay(); }, close: () => { closeOverlay(); S.uploads = S.uploads.filter((u) => !u.done && !u.err); },
-  eye: (el) => { const i = el.previousElementSibling; i.type = i.type === 'password' ? 'text' : 'password'; },
+  eye: (el) => { const i = el.previousElementSibling, show = i.type === 'password'; i.type = show ? 'text' : 'password'; el.classList.toggle('on', show); el.setAttribute('aria-pressed', show); el.setAttribute('aria-label', show ? 'Hide password' : 'Show password'); },
+  resend: async (el) => { const p = S.pending; if (!p || Date.now() < p.resendAt) return; el.disabled = true; try { await api('POST', p.purpose === 'reset' ? '/api/auth/forgot' : '/api/auth/resend', { email: p.email }); setPending(p.email, p.purpose, 60); toast('A new code is on its way'); otpEls().forEach((x) => { x.value = ''; }); otpEls()[0]?.focus(); } catch (e) { toast(e.message, true); } tickResend(); },
+  changeemail: () => { const reset = S.pending?.purpose === 'reset'; clearPending(); go(reset ? '/forgot' : '/register'); },
+  pdfzoom: (el) => { pdfZoom = Math.min(3, Math.max(0.5, pdfZoom + Number(el.dataset.d))); layoutPdf(); },
   upload: () => { S.uploads = []; uploadDialog(); }, choose: () => picker.click(), retryup: (el) => { const u = S.uploads.find((x) => x.id === el.dataset.id); if (u) sendUpload(u); },
   open: (el) => go((el.dataset.shared ? '/read/' : '/doc/') + el.dataset.id),
   back: () => { if (history.length > 1) history.back(); else go('/files'); }, retry: () => route(),
@@ -291,16 +422,48 @@ document.addEventListener('click', (e) => { const el = e.target.closest('[data-a
 document.addEventListener('keydown', (e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('.row,.drop')) { e.preventDefault(); e.target.click(); } });
 document.addEventListener('submit', async (e) => {
   const f = e.target.closest('[data-form]'); if (!f) return; e.preventDefault();
-  const data = Object.fromEntries(new FormData(f)), err = $('#formerr'), btn = f.querySelector('[type=submit]'); err.textContent = '';
-  btn.disabled = true;
+  const kind = f.dataset.form, data = Object.fromEntries(new FormData(f)), err = $('#formerr'), btn = f.querySelector('[type=submit]');
+  if (btn.disabled) return; err.textContent = '';
+  const fail = (msg, focus) => { err.textContent = msg; err.classList.remove('shake'); void err.offsetWidth; err.classList.add('shake'); (typeof focus === 'string' ? $(focus) : focus)?.focus(); };
+  if (kind === 'verify' || kind === 'reset') { data.email = S.pending?.email; data.code = otpValue(); if (!/^\d{6}$/.test(data.code)) return fail('Enter the 6-digit code', otpEls()[otpValue().length] || otpEls()[5]); }
+  if (kind === 'register' && !String(data.name || '').trim()) return fail('Enter your full name', '#name');
+  if (kind === 'register' || kind === 'forgot' || kind === 'signin') { data.email = String(data.email || '').trim(); if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(data.email)) return fail('Enter a valid email address', '#email'); }
+  if (kind === 'register' || kind === 'reset') {
+    const r = PW.evaluate(data.password, { name: data.name, email: data.email });
+    if (!r.ok) return fail(PW.problem(data.password, { name: data.name, email: data.email }), '#pw');
+    if (data.password !== data.confirm) return fail('The two passwords don’t match', '#pw2');
+  }
+  btn.disabled = true; btn.classList.add('busy');
   try {
-    if (f.dataset.form === 'share') {
+    if (kind === 'share') {
       const r = await api('PUT', `/api/documents/${f.dataset.id}/shares`, data); S.doc = r.document; $('#main').innerHTML = docView(S.doc, 'people').s; toast('Access granted'); loadDocs().catch(() => {});
-    } else {
-      S.user = (await api('POST', '/api/auth/' + (f.dataset.form === 'register' ? 'register' : 'login'), data)).user; S.expired = false; S.loaded = false; go('/files');
+    } else if (kind === 'register') {
+      const r = await api('POST', '/api/auth/register', data); setPending(r.email, 'verify', r.resend_in); go('/verify');
+    } else if (kind === 'signin') {
+      try { S.user = (await api('POST', '/api/auth/login', data)).user; S.expired = false; S.loaded = false; go('/files'); }
+      catch (ex) { if (ex.data?.needs_verification) { setPending(ex.data.email || data.email, 'verify', 60); go('/verify'); toast('Verify your email to continue'); } else throw ex; }
+    } else if (kind === 'verify') {
+      S.user = (await api('POST', '/api/auth/verify', data)).user; clearPending(); S.expired = false; S.loaded = false; toast('Email verified. Welcome to TrustVault!'); go('/files');
+    } else if (kind === 'forgot') {
+      await api('POST', '/api/auth/forgot', data); setPending(data.email, 'reset', 60); go('/reset');
+    } else if (kind === 'reset') {
+      await api('POST', '/api/auth/reset', data); clearPending(); toast('Password updated. Please sign in.'); go('/signin');
     }
-  } catch (ex) { err.textContent = ex.message; btn.disabled = false; }
+  } catch (ex) {
+    fail(ex.message); if (kind === 'verify' || kind === 'reset') { if (ex.status === 400 && /code/i.test(ex.message)) { otpEls().forEach((x) => { x.value = ''; }); otpEls()[0]?.focus(); } }
+  } finally { btn.disabled = false; btn.classList.remove('busy'); }
 });
+document.addEventListener('input', (e) => {
+  const t = e.target; const fe = $('#formerr'); if (fe && fe.textContent && t.closest?.('[data-form]')) fe.textContent = '';
+  if (t.classList.contains('otp-d')) { const d = t.value.replace(/\D/g, ''); t.value = ''; if (d) otpFill(otpEls().indexOf(t), d); return; }
+  if (t.id === 'pw' || t.id === 'name' || t.id === 'email') updateMeter(); else if (t.id === 'pw2') updateMatch();
+});
+document.addEventListener('keydown', (e) => {
+  const t = e.target; if (!t.classList?.contains('otp-d')) return; const els = otpEls(), i = els.indexOf(t);
+  if (e.key === 'Backspace' && !t.value && i > 0) { e.preventDefault(); els[i - 1].value = ''; els[i - 1].focus(); }
+  else if (e.key === 'ArrowLeft' && i > 0) { e.preventDefault(); els[i - 1].focus(); } else if (e.key === 'ArrowRight' && i < 5) { e.preventDefault(); els[i + 1].focus(); }
+});
+document.addEventListener('paste', (e) => { const t = e.target; if (!t.classList?.contains('otp-d')) return; e.preventDefault(); const d = (e.clipboardData?.getData('text') || '').replace(/\D/g, ''); if (d) otpFill(d.length >= 6 ? 0 : otpEls().indexOf(t), d.slice(0, 6)); });
 const dz = () => $('#drop') || $('.main');
 document.addEventListener('dragover', (e) => { if (S.user && path().match(/^\/(files)?$/)) { e.preventDefault(); $('#drop')?.classList.add('over'); } });
 document.addEventListener('dragleave', () => $('#drop')?.classList.remove('over'));

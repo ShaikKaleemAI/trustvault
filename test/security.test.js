@@ -3,10 +3,11 @@ const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
 const { createApp } = require('../server/app');
 
-let base, server, db, verifyChain; const jar = {};
+let base, server, db, verifyChain; const jar = {}, mails = [];
+const PW = 'Correct-Horse-9';
 test.before(async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-'));
-  ({ server, db, verifyChain } = createApp({ dataDir: dir, adminEmails: ['admin@x.com'] }));
+  ({ server, db, verifyChain } = createApp({ dataDir: dir, adminEmails: ['admin@x.com'], mailer: { sendOtp: async (m) => { mails.push(m); } } }));
   await new Promise((r) => server.listen(0, r)); base = `http://127.0.0.1:${server.address().port}`;
 });
 test.after(() => server.close());
@@ -18,7 +19,11 @@ async function call(who, method, url, body, raw) {
   const type = res.headers.get('content-type') || '';
   return { status: res.status, body: type.includes('json') ? await res.json() : Buffer.from(await res.arrayBuffer()) };
 }
-const reg = (who, email = `${who}@x.com`) => call(who, 'POST', '/api/auth/register', { name: who, email, password: 'password123' });
+// Registration is two steps now: register (sends a code) then verify (opens the session).
+const reg = async (who, email = `${who}@x.com`) => {
+  const r = await call(who, 'POST', '/api/auth/register', { name: who, email, password: PW, confirm: PW }); if (r.status !== 202) return r;
+  return call(who, 'POST', '/api/auth/verify', { email, code: mails.filter((m) => m.to === email).pop().code });
+};
 const upload = (who, name = 'a.pdf', content = 'SECRET-BYTES') => call(who, 'POST', `/api/documents?name=${encodeURIComponent(name)}`, content, true);
 const audits = (docId) => db.prepare('SELECT action FROM audit_log WHERE document_id=? ORDER BY id').all(docId).map((r) => r.action);
 
@@ -27,7 +32,7 @@ test('accounts: register, login, bad password, protected routes', async () => {
   assert.equal((await reg('owner')).status, 409);
   assert.equal((await call('x', 'GET', '/api/documents')).status, 401);
   assert.equal((await call('x', 'POST', '/api/auth/login', { email: 'owner@x.com', password: 'nope' })).status, 401);
-  assert.equal((await call('owner', 'POST', '/api/auth/login', { email: 'owner@x.com', password: 'password123' })).status, 200);
+  assert.equal((await call('owner', 'POST', '/api/auth/login', { email: 'owner@x.com', password: PW })).status, 200);
   assert.equal(db.prepare("SELECT pw_hash FROM users WHERE email='owner@x.com'").get().pw_hash.startsWith('scrypt$'), true);
 });
 
@@ -106,8 +111,10 @@ test('hardening: CSRF origin check, safe file headers, bounded audit noise, regi
   assert.equal(evil.status, 403);
   assert.equal((await call('owner', 'GET', '/api/me')).status, 200);   // session untouched by the forged request
 
-  const id = (await upload('owner', 'page.html', '<script>alert(1)</script>')).body.document.id;   // html is never previewable
-  assert.equal((await call('owner', 'GET', `/api/documents/${id}/view`)).status, 415);
+  const id = (await upload('owner', 'page.html', '<script>alert(1)</script>')).body.document.id;   // html is viewable as SOURCE TEXT, never rendered
+  const vw = await fetch(`${base}/api/documents/${id}/view`, { headers: { cookie: jar.owner } });
+  assert.equal(vw.status, 200); assert.match(vw.headers.get('content-type'), /^text\/plain/); assert.equal(vw.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(await vw.text(), '<script>alert(1)</script>');
   const dl = await fetch(`${base}/api/documents/${id}/download`, { headers: { cookie: jar.owner } });
   assert.equal(dl.headers.get('content-type'), 'application/octet-stream');
   assert.match(dl.headers.get('content-disposition'), /^attachment/);
@@ -120,9 +127,9 @@ test('hardening: CSRF origin check, safe file headers, bounded audit noise, regi
   for (let i = 0; i < 20; i++) await call('z', 'POST', '/api/auth/login', { email: `ghost${i}@x.com`, password: 'x' });
   const after = db.prepare("SELECT COUNT(*) c FROM audit_log WHERE action='login_failed'").get().c;
   assert.ok(after - before <= 2, `failed logins wrote ${after - before} entries`);   // unknown emails write none; real account writes at most 2
-  assert.equal((await call('z', 'POST', '/api/auth/login', { email: 'bob@x.com', password: 'password123' })).status, 429);   // locked out even with the right password
+  assert.equal((await call('z', 'POST', '/api/auth/login', { email: 'bob@x.com', password: PW })).status, 429);   // locked out even with the right password
 
-  let last; for (let i = 0; i < 12; i++) last = await call('r' + i, 'POST', '/api/auth/register', { name: 'n', email: `r${i}@x.com`, password: 'password123' });
+  let last; for (let i = 0; i < 12; i++) last = await call('r' + i, 'POST', '/api/auth/register', { name: 'n', email: `r${i}@x.com`, password: PW, confirm: PW });
   assert.equal(last.status, 429);
 });
 

@@ -15,11 +15,16 @@ Each row: how someone could try to reach a document that is not theirs (or hide 
 | 9 | Edit audit rows with direct DB access (drops triggers) | Hash chain; `/api/audit/verify` reports the first broken entry. This is tamper-**evident**, not tamper-proof: anyone who can rewrite the whole table could rebuild the chain, so ship the head hash off-box for stronger guarantees. | G5 |
 | 10 | Missing or duplicate audit entries | Entry written in the same transaction as the action; refused requests write nothing; one request = one entry. | G5 |
 | 11 | Cross-site request forgery | SameSite=Strict cookie, JSON-only mutations, Origin check on non-GET. | hardening test |
-| 12 | Malicious upload (HTML/SVG/script) executed on our origin | Content type comes from a server-side whitelist, never the client; `nosniff`; served with `Content-Security-Policy: sandbox`; downloads are `application/octet-stream` attachments. | hardening test |
+| 12 | Malicious upload (HTML/SVG/script) executed on our origin | Content type comes from a server-side whitelist, never the client; HTML/SVG/code previews are served as `text/plain` and drawn with `textContent`, so they are shown, not run; `nosniff`; served with `Content-Security-Policy: sandbox`; downloads are `application/octet-stream` attachments. | hardening test |
 | 13 | XSS through file names or names | Client escapes every dynamic value (`html` tagged template); strict CSP. Test stores a hostile name verbatim; rendering escape checked manually. | hardening test |
 | 14 | Password guessing / enumeration | scrypt + per-user salt, constant-time compare, dummy hash for unknown emails, 5 attempts / 15 min per IP+email, generic error. | hardening test (lockout, bounded audit noise, registration limit) |
 | 15 | Path traversal via ids or static paths | Ids restricted to `[\w-]`, files stored under random keys, static paths normalised and confined. | G1 |
 | 16 | Oversized upload / disk exhaustion | 25 MB limit enforced on header and while streaming. | uploads |
 | 17 | Admin reading private content | Admin role governs sharing/audit only; content needs a share. | admin |
 
-Known gaps: no email verification or password reset; rate limits are in-memory (per process); single-process SQLite.
+| 18 | Sign up with someone else's email | Account stays unverified (cannot sign in or receive shares) until a 6-digit emailed code is entered. | otp tests |
+| 19 | Guess or replay an email code | Hashed at rest, single use, 10 min expiry, locked after 5 misses, resend throttled, same response for unknown emails. | otp tests |
+| 20 | Weak or common passwords | One shared rule (`public/strength.js`) enforced in the browser and the server; confirmation must match. | otp tests |
+| 21 | Stolen session after a password reset | Reset deletes every session for that user. | otp tests |
+
+Known gaps: view-only cannot stop screenshots of what a person is allowed to see; rate limits are in-memory (per process); single-process SQLite.
