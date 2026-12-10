@@ -1,34 +1,36 @@
-# Deploy & update guide
+# Deploy and update guide
 
-## Why not Vercel
-Vercel runs serverless functions: no persistent disk (this app stores SQLite + uploaded files on disk) and a ~4.5 MB request-body limit (uploads here go up to 25 MB). Running it there needs a rewrite (hosted Postgres + object storage). Use a host with a persistent disk: **Render** (already configured here), Fly.io or Railway.
+## 1. Pick a host with a persistent disk (this decides your Security and Functionality marks)
+The brief says the database must not reset. TrustVault keeps SQLite and uploaded files in `DATA_DIR`. That folder must be on a **persistent disk**.
 
-## 1. Brevo (email codes)
-1. Create a free account at brevo.com.
-2. Senders, Domains & Dedicated IPs → Senders → add and **verify** the address you will send from.
-3. SMTP & API → API Keys → generate a key (starts with `xkeysib-`).
-4. Keep both values for step 3 below. Never commit them.
+**Render:** open the service, **Settings > Instance Type**, choose a paid type, then **Disks > Add Disk**, mount path `/data`, 1 GB. Free instances have no disk, so everything is wiped on restart or redeploy.
 
-## 2. Test locally
+**Check it:** open `https://<your-app>/api/health`. `"persistent_volume": true` means data survives restarts. `false` means it does not. The server also prints a `[storage] WARNING` line in the logs when this is wrong.
+
+Why not Vercel: serverless functions have no persistent disk and cap request bodies (~4.5 MB; uploads here go to 25 MB). Use Render, Fly.io or Railway (volume).
+
+## 2. Environment variables (Render > Environment)
+| Name | Value |
+|---|---|
+| `TRUST_PROXY` | `1` |
+| `ADMIN_EMAILS` | **your email**: that account becomes admin and sees the sign-up mode toggle on the Account page |
+| `REQUIRE_EMAIL_OTP` | starting mode only: `false` (default, testing mode) or `true`. After an admin uses the toggle, the saved choice wins |
+| `BREVO_API_KEY`, `BREVO_SENDER_EMAIL`, `BREVO_SENDER_NAME` | only for email codes and password reset |
+| `REGISTER_LIMIT` | optional, sign-ups per IP per hour (default 30) |
+
+Recommendation for the assessment: leave the toggle in **Testing mode** so assessors with throwaway emails can sign up. Switch to **Verified mode** only for your own demo (it needs Brevo configured; the server refuses to switch it on otherwise).
+
+## 3. Brevo (only if you use email codes)
+Settings > SMTP & API > **API Keys & MCP** > Generate (Restricted, Transactional email = All). Add the key and your verified sender (Settings > Senders, domains, IPs) in Render. Do not activate IP blocking for API keys.
+
+## 4. Update workflow
 ```
-npm test                       # 15+ tests should pass
-cp .env.example .env           # Windows: copy .env.example .env
-# fill BREVO_* in .env (or leave empty: codes print in the terminal)
-npm start                      # http://localhost:3000
+npm test
+git add -A
+git commit -m "describe the change"
+git push
 ```
+Render redeploys on every push. Commit in small steps while you work; assessors read the history.
 
-## 3. Push and deploy on Render
-```
-git add -A && git commit -m "v2: OTP, password strength, PDF/code viewer, redesign" && git push
-```
-Render dashboard → your `trustvault` service → **Environment**, set:
-* `BREVO_API_KEY`, `BREVO_SENDER_EMAIL` (verified sender), `BREVO_SENDER_NAME=TrustVault`
-* `ADMIN_EMAILS` (optional), `TRUST_PROXY=1`
-
-The service must have a **persistent disk at `/data`** (paid instance). On a free instance the database and files vanish on every restart. Render redeploys on each push; or use Manual Deploy → Deploy latest commit.
-
-## 4. Check after deploy
-* Register → email arrives (check spam the first time) → code → you are in.
-* Upload a PDF and an `.html` file → both open in the viewer.
-* Share as "Can view" with a second account → no Download button, file opens.
-* Existing accounts keep working (they are treated as already verified).
+## 5. Keep the free tier awake (only if you stay on a free instance)
+A free instance sleeps after about 15 minutes idle and takes up to ~50 s to wake. Open the link yourself shortly before the deadline, or point a free uptime monitor at `/api/health`. This does **not** fix data loss; only a disk does.

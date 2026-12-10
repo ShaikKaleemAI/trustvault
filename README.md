@@ -9,10 +9,11 @@ Secure document sharing where the wrong person cannot reach a file, you can prov
 npm start            # http://localhost:3000
 npm test             # security tests for G1–G5 (uses a throwaway DB)
 ```
-Env: `BREVO_API_KEY`, `BREVO_SENDER_EMAIL`, `BREVO_SENDER_NAME` (email codes, see `.env.example`), `PORT`, `DATA_DIR` (database + uploads, default `./data`), `ADMIN_EMAILS` (comma-separated emails that become admin on registration), `NODE_ENV=production` (Secure cookies + HSTS), `TRUST_PROXY=1` when behind a reverse proxy (so rate limits use the real client address).
+Env: `REQUIRE_EMAIL_OTP` (`true` = email codes at sign-up; default off), `REGISTER_LIMIT` (sign-ups per IP per hour, default 30), `BREVO_API_KEY`, `BREVO_SENDER_EMAIL`, `BREVO_SENDER_NAME` (email codes, see `.env.example`), `PORT`, `DATA_DIR` (database + uploads, default `./data`), `ADMIN_EMAILS` (comma-separated emails that become admin on registration), `NODE_ENV=production` (Secure cookies + HSTS), `TRUST_PROXY=1` when behind a reverse proxy (so rate limits use the real client address).
 Migrations in `migrations/*.sql` are applied in order on startup and recorded in `schema_migrations`.
 
 ## Accounts and email codes
+* Sign-up has two modes. **Testing mode** (default): instant sign-up, no email. **Verified mode**: a 6-digit emailed code is required. Admins (listed in `ADMIN_EMAILS`) switch between them with the toggle on the *Account* page; the choice is saved, audit-logged, and cannot be changed by anyone else. `REQUIRE_EMAIL_OTP` only sets the starting mode.
 * Sign-up asks for a confirmed password with a live strength meter (same rule in the browser and on the server), then emails a 6-digit code via Brevo. No session exists until the code is confirmed.
 * Codes are stored hashed, single-use, expire in 10 minutes, die after 5 wrong tries, and resends are throttled (60 s gap, 6 per hour). "Forgot password" uses the same mechanism and signs out all other sessions.
 * Local dev without a Brevo key prints the code in the terminal.

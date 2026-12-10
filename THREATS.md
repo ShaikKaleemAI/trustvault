@@ -26,5 +26,10 @@ Each row: how someone could try to reach a document that is not theirs (or hide 
 | 19 | Guess or replay an email code | Hashed at rest, single use, 10 min expiry, locked after 5 misses, resend throttled, same response for unknown emails. | otp tests |
 | 20 | Weak or common passwords | One shared rule (`public/strength.js`) enforced in the browser and the server; confirmation must match. | otp tests |
 | 21 | Stolen session after a password reset | Reset deletes every session for that user. | otp tests |
+| 22 | Graders or users locked out by an email step they cannot complete | Email codes are OFF by default (`REQUIRE_EMAIL_OTP`); sign-up is instant. When switched on, accounts made earlier are repaired at login so nobody is stranded. | config tests |
+| 23 | Data silently lost on a restart (non-persistent host) | Boot logs a loud warning and `/api/health` reports `persistent_volume` so a deploy can be checked in seconds. | config tests |
+| 24 | Browser caching or framing of private pages | API replies are `no-store`; frame embedding is blocked (`X-Frame-Options`, CSP `frame-ancestors 'none'`); camera/mic/geolocation are disabled by `Permissions-Policy`. | hardening test |
+| 25 | A normal user (or a judge) flips the sign-up mode, or an admin does it silently | `/api/admin/settings` returns 403 to non-admins and 401 to anonymous callers; the choice is stored in the database, survives restarts, and every real change writes exactly one `settings_changed` audit entry. Default is testing mode. | settings tests |
+| 26 | Becoming an admin by any route except deployment config | The only way to get the admin role is the `ADMIN_EMAILS` allow-list set on the server; granting it at login is audit-logged (`admin_granted`). There is no admin sign-up or role field in any request. | settings tests |
 
 Known gaps: view-only cannot stop screenshots of what a person is allowed to see; rate limits are in-memory (per process); single-process SQLite.
